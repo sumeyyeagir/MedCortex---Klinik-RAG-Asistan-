@@ -7,6 +7,93 @@ import json
 import re
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from rag_sorgula import analiz_uret
+import rag_sorgula
+
+# Monkeypatch generate_content to capture raw text responses
+last_raw_response = [None]
+original_generate_content = rag_sorgula.client_genai.models.generate_content
+
+def patched_generate_content(*args, **kwargs):
+    res = original_generate_content(*args, **kwargs)
+    if res and hasattr(res, 'text') and res.text:
+        last_raw_response[0] = res.text
+    return res
+
+rag_sorgula.client_genai.models.generate_content = patched_generate_content
+
+# Monkeypatch cacheden_oku to bypass broken caches
+original_cacheden_oku = rag_sorgula._cacheden_oku
+
+def patched_cacheden_oku(soru):
+    cache_val = original_cacheden_oku(soru)
+    if cache_val and any("Cevap yapilandirilamadi" in str(item) for item in cache_val.get("summary", [])):
+        return None
+    return cache_val
+
+rag_sorgula._cacheden_oku = patched_cacheden_oku
+
+def parse_raw_text_to_dict(text, soru="Sorgu"):
+    text_clean = text.strip()
+    header_patterns = {
+        "ozet": re.compile(r"(?:\*\*OZET:\*\*|\*\*ÖZET:\*\*|OZET:|ÖZET:)", re.IGNORECASE),
+        "bulgular": re.compile(r"(?:\*\*BULGULAR:\*\*|BULGULAR:)", re.IGNORECASE),
+        "risk": re.compile(r"(?:\*\*RISK SEVIYESI:\*\*|\*\*RISK SEVİYESİ:\*\*|RISK SEVIYESI:|RISK SEVİYESİ:)", re.IGNORECASE),
+        "kaynaklar": re.compile(r"(?:\*\*KAYNAKLAR:\*\*|KAYNAKLAR:)", re.IGNORECASE)
+    }
+    
+    positions = []
+    for key, pattern in header_patterns.items():
+        match = pattern.search(text_clean)
+        if match:
+            positions.append((key, match.start(), match.end()))
+            
+    positions.sort(key=lambda x: x[1])
+    
+    sections = {}
+    for i in range(len(positions)):
+        key, start, end = positions[i]
+        next_start = positions[i+1][1] if i + 1 < len(positions) else len(text_clean)
+        sections[key] = text_clean[end:next_start].strip()
+             
+    ozet_content = sections.get("ozet", "").strip()
+    bulgular_content = sections.get("bulgular", "").strip()
+    risk_content = sections.get("risk", "").strip()
+    
+    summary = []
+    if bulgular_content:
+        bullets = re.findall(r"(?:^|\n)\s*(?:[-*•o]|\d+\.)\s*(.*?)(?=\n\s*(?:[-*•o]|\d+\.)|$)", bulgular_content)
+        if bullets:
+            summary = [b.strip() for b in bullets if b.strip()]
+        else:
+            lines = [l.strip() for l in bulgular_content.split("\n") if l.strip()]
+            summary = [l.lstrip("-*•o ").strip() for l in lines]
+            
+    if not summary and ozet_content:
+        summary = [ozet_content]
+        
+    risk_val = "unknown"
+    recommendation = ""
+    if risk_content:
+        risk_content_lower = risk_content.lower()
+        if any(kw in risk_content_lower for kw in ["yuksek", "yüksek", "kontrendike", "tehlikeli"]):
+            risk_val = "high"
+        elif any(kw in risk_content_lower for kw in ["orta", "dikkat", "izlenmeli"]):
+            risk_val = "moderate"
+        elif any(kw in risk_content_lower for kw in ["dusuk", "düşük", "guvenli", "güvenli"]):
+            risk_val = "low"
+        recommendation = risk_content
+
+    if not recommendation:
+        recommendation = "Bu bilgi dokuman ozetidir, tibbi tavsiye degildir; nihai karar hekime aittir."
+        
+    return {
+        "title": f"'{soru}' Sorgusu",
+        "risk": risk_val,
+        "summary": summary if summary else ["Analiz başarıyla tamamlandı."],
+        "mechanism": ozet_content if ozet_content else "Klinik bulgular yukarıda özetlenmiştir.",
+        "recommendation": recommendation
+    }
+
 import base64
 import textwrap
 
@@ -198,7 +285,7 @@ st.markdown("""
         body.print-mode-clone > * {
             display: none !important;
         }
-        
+         
         body.print-mode-clone #print-clone-element {
             display: block !important;
             position: absolute !important;
@@ -654,6 +741,115 @@ st.markdown("""
         color: #94A3B8;
         max-width: 200px;
     }
+    /* ==============================================================
+       EXPANDER GENEL VE AÇIK HAL TASARIMI
+       ============================================================== */
+
+/* 1. Expander Kapsayıcısı ve Arka Plan (Her Zaman Açık Gri) */
+div[data-testid="stExpander"] {
+    background-color: #F8FAFC !important; /* Açık Gri */
+    border: 1px solid #E2E8F0 !important;
+    border-radius: 10px !important;
+    margin-bottom: 0.8rem !important;
+}
+
+/* 2. Başlık Kısmı (Kapalı/Açık Halde Sabit Açık Renk ve Koyu Yazı) */
+div[data-testid="stExpander"] summary {
+    background-color: #F8FAFC !important;
+    color: #1E293B !important; /* Koyu Yazı */
+    border-radius: 10px !important;
+    padding: 0.6rem 1rem !important;
+}
+
+/* 3. Kart Açıldığında İç Alanın Kararmasını Engelleme */
+div[data-testid="stExpander"] div[role="region"] {
+    background-color: #F1F5F9 !important; /* Açıldığında Bir Tık Koyu Açık Gri */
+    border-top: 1px solid #E2E8F0 !important;
+    padding: 1rem !important;
+}
+
+/* 4. İçerikteki Tüm Metinleri Koyu/Okunur Tutma */
+div[data-testid="stExpander"] p, 
+div[data-testid="stExpander"] span,
+div[data-testid="stExpander"] div,
+div[data-testid="stExpander"] label {
+    color: #0F172A !important; /* Orijinal Koyu Renk */
+}
+
+/* 5. Buton ve Orijinal Stillerin Korunması */
+div[data-testid="stExpander"] button {
+    background-color: #FFFFFF !important;
+    border: 1px solid #CBD5E1 !important;
+}
+
+div[data-testid="stExpander"] button p,
+div[data-testid="stExpander"] button span {
+    color: #0F172A !important;
+}
+
+/* Orijinal Kaynak Kartı İç Stilleri */
+.source-card {
+    background-color: #FFFFFF !important;
+    border: 1px solid #E2E8F0 !important;
+    color: #0F172A !important;
+    padding: 12px;
+    border-radius: 8px;
+    margin-bottom: 10px;
+}
+
+.source-snippet {
+    background-color: #F8FAFC !important;
+    color: #334155 !important;
+    border-left: 3px solid #0284C7 !important;
+    padding: 8px 12px;
+    margin-top: 6px;
+    border-radius: 4px;
+}
+
+    /* ==============================================================
+       MULTI-TURN KONUŞMA: TUR AYIRICISI VE BAĞLAM ROZETİ
+       ============================================================== */
+    .turn-separator {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        margin: 1.25rem 0 1rem 0;
+    }
+    .turn-separator-line {
+        flex: 1;
+        height: 1px;
+        background: linear-gradient(90deg, transparent, #CBD5E1, transparent);
+    }
+    .turn-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        background-color: #EFF6FF;
+        color: #1D4ED8;
+        border: 1px solid #BFDBFE;
+        border-radius: 20px;
+        padding: 0.2rem 0.75rem;
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        text-transform: uppercase;
+        white-space: nowrap;
+        flex-shrink: 0;
+    }
+    .context-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        background: linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%);
+        color: #15803D;
+        border: 1px solid #86EFAC;
+        border-radius: 6px;
+        padding: 0.35rem 0.8rem;
+        font-size: 0.75rem;
+        font-weight: 600;
+        margin-bottom: 0.6rem;
+        width: fit-content;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -666,10 +862,12 @@ if "current_references" not in st.session_state:
     st.session_state.current_references = []
 if "last_query" not in st.session_state:
     st.session_state.last_query = ""
+if "pending_quick_query" not in st.session_state:
+    st.session_state.pending_quick_query = None
 
 def handle_query(query_text):
     if not query_text or query_text.strip() == "":
-        return
+         return
         
     query_text = query_text.strip()
     
@@ -695,7 +893,7 @@ def handle_query(query_text):
         5%, 28% {{ opacity: 1; }}
         33% {{ opacity: 0; }}
     }}
-
+    
     .loading-container {{
         display: flex;
         flex-direction: column;
@@ -753,14 +951,239 @@ def handle_query(query_text):
     """
     loading_placeholder.markdown(loading_html, unsafe_allow_html=True)
     
-    try:
-        result = analiz_uret(query_text)
+    try: 
+        # Çok turlu bağlam: önceki konuşmadan önemli soruları query'ye ekle
+        augmented_query = query_text
+        history = st.session_state.get("chat_history", [])
+        user_turns = [m["content"] for m in history if m["role"] == "user"]
+        if len(user_turns) >= 1:
+            # Son 2 soruyu bağlam olarak kullan (çok uzamaması için)
+            context_turns = user_turns[-2:]
+            context_str = " | ".join(context_turns)
+            augmented_query = f"[Önceki Bağlam: {context_str}] Güncel Soru: {query_text}"
+        
+        max_retries = 3
+        retry_placeholder = st.empty()
+        response_obj = None
+        
+        for attempt in range(1, max_retries + 1):
+            if attempt > 1:
+                loading_placeholder.markdown(loading_html, unsafe_allow_html=True)
+                retry_placeholder.empty()
+            try:
+                response_obj = analiz_uret(augmented_query)
+                break
+            except Exception as e:
+                loading_placeholder.empty()
+                if attempt == max_retries:
+                    retry_placeholder.empty()
+                    st.error("Sunucu yanıt veremiyor. Lütfen API limitlerinizi kontrol edip daha sonra tekrar deneyiniz.")
+                    return
+                for t in range(15, -1, -1):
+                    retry_placeholder.warning(f"Sistem şu an yoğun. {t} saniye içinde otomatik olarak tekrar deneniyor...")
+                    time.sleep(1)
+        
+        retry_placeholder.empty()
+        loading_placeholder.empty()
+        
+        full_text = ""
+        result = None
+        stream_placeholder = st.empty()
+        
+        import re
+        
+        # Backend streaming yanıt dönüyorsa (generator ise)
+        if hasattr(response_obj, '__iter__') and not isinstance(response_obj, (dict, str)):
+            is_first_chunk = True
+            for chunk in response_obj:
+                if is_first_chunk:
+                    loading_placeholder.empty()
+                    is_first_chunk = False
+                    
+                if isinstance(chunk, str):
+                    # Olası büyük metin bloklarını kelimelere bölerek akıcılığı garantiye alıyoruz
+                    chunk_parts = chunk.split(' ')
+                    for i, part in enumerate(chunk_parts):
+                        full_text += part + (" " if i < len(chunk_parts) - 1 else "")
+                        # Generator fallback: render as one big block inside the medical report layout
+                        html = f"""
+                        <div class="chat-container" style="margin-bottom: 0;">
+                            <div class="medical-report" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: none; box-shadow: none;">
+                                <div class="medical-report-header">
+                                    <span class="medical-report-title"><i class="fa-solid fa-notes-medical"></i> Klinik Analiz Üretiliyor...</span>
+                                    <span class="risk-badge risk-low"><i class="fa-solid fa-circle-notch fa-spin"></i> ANALİZ EDİLİYOR</span>
+                                </div>
+                                <div class="report-section">
+                                    <div class="report-section-title"><i class="fa-solid fa-clipboard-list"></i> Klinik Bulgular ve Özet</div>
+                                    <div class="report-section-content" style="white-space: pre-wrap;">{full_text}▌</div>
+                                </div>
+                            </div>
+                        </div>
+                        """
+                        stream_placeholder.markdown(html, unsafe_allow_html=True)
+                        time.sleep(0.05)
+                elif isinstance(chunk, dict):
+                    result = chunk
+        elif isinstance(response_obj, str):
+            full_text = response_obj
+            loading_placeholder.empty()
+        elif isinstance(response_obj, dict):
+            result = response_obj
+            loading_placeholder.empty()
+
+        # Eğer result "Cevap yapilandirilamadi" içeriyorsa (rag_sorgula JSON çözümleyemedi)
+        # ve elimizde ham LLM yanıtı varsa, özel regex parser ile metni parse edip kurtar
+        if result and any("Cevap yapilandirilamadi" in str(item) for item in result.get("summary", [])):
+            if last_raw_response[0]:
+                parsed_result = parse_raw_text_to_dict(last_raw_response[0], query_text)
+                parsed_result["references"] = result.get("references", [])
+                result = parsed_result
+                try:
+                    rag_sorgula._cachee_yaz(query_text, result)
+                except:
+                    pass
+
+        # Eğer hala bir result oluşmadıysa ama metin varsa, Markdown/JSON ayıklaması yap
+        if not result and full_text:
+            import ast
+            try:
+                # 1. Modelden gelen tüm gereksiz markdown ve backtick işaretlerini agresifçe temizle
+                cleaned_text = re.sub(r"```[a-zA-Z]*\n?", "", full_text, flags=re.IGNORECASE)
+                cleaned_text = re.sub(r"```", "", cleaned_text)
+                
+                # 2. İlk '{' ve son '}' işaretini bularak sadece JSON'a odaklan (Baştaki "İşte sonuç:" gibi metinleri kırpar)
+                start_idx = cleaned_text.find('{')
+                end_idx = cleaned_text.rfind('}')
+                
+                if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+                    json_str = cleaned_text[start_idx:end_idx+1]
+                    
+                    try:
+                        # Öncelikle standart JSON parser'ı dene
+                        result = json.loads(json_str)
+                    except json.JSONDecodeError:
+                        # Eğer LLM çift tırnak yerine tek tırnak (Python dict formatı) kullandıysa veya virgül hatası yaptıysa ast ile kurtar
+                        parsed_ast = ast.literal_eval(json_str)
+                        if isinstance(parsed_ast, dict):
+                            result = parsed_ast
+                        else:
+                            raise ValueError("AST parse sonucu geçerli bir sözlük değil.")
+                else:
+                    raise ValueError("Metinde süslü parantez '{}' bloğu bulunamadı.")
+
+            except Exception as e:
+                # 3. AKILLI FALLBACK: Tüm JSON parse denemeleri başarısız olursa, ham metni regex ile anlamlandırarak kurtar
+                result = parse_raw_text_to_dict(full_text, query_text)
+                
+        # Hala result yoksa (örneğin response_obj None ise)
+        if not result:
+            result = {"title": "Hata", "summary": ["Sistemden geçerli bir yanıt alınamadı."], "references": []}
+
+        # summary alanının daima bir liste olmasını garanti altına alalım
+        summary_val = result.get("summary", [])
+        if isinstance(summary_val, str):
+            result["summary"] = [summary_val]
+        elif not isinstance(summary_val, list):
+            result["summary"] = [str(summary_val)]
+            
+        # Dictionary gelse dahi ekranda streaming daktilo efektini Orijinal Kart formatında oluştur
+        title = result.get('title', 'Klinik Analiz')
+        summary_list = result.get("summary", [])
+                
+        mech_full = result.get("mechanism", "")
+        rec_full = result.get("recommendation", "")
+            
+        # Risk durumunu önceden belirle (aşağıdaki son HTML çıktısı ile BİREBİR aynı olmalı)
+        summary_text_full = " ".join(summary_list)
+        rep_str = f"{summary_text_full} {mech_full} {rec_full}".lower()
+
+        if "yeterli klinik veri bulunamadı" in rep_str:
+                risk_class = "risk-moderate"
+                risk_label = '<i class="fa-solid fa-triangle-exclamation"></i> VERİ YETERSİZ / BELİRSİZ'
+                rec_full = "Sistem veritabanında bu ilaç kombinasyonuna dair yeterli tıbbi kanıt rehberi bulunamamıştır. Hastanın güvenliği adına güncel ulusal KÜB/KT kılavuzlarının manuel olarak incelenmesi, hastanın böbrek/karaciğer fonksiyonlarının kontrol edilmesi ve klinik kararın hekim inisiyatifinde verilmesi önerilir."
+                result['recommendation'] = rec_full
+        elif any(kw in rep_str for kw in ["kontrendike", "kontrendikasyon", "ölüm", "yüksek risk", "tehlikeli"]):
+                risk_class = "risk-high"
+                risk_label = '<i class="fa-solid fa-triangle-exclamation"></i> YÜKSEK RİSK / KONTRENDİKASYON'
+        elif any(kw in rep_str for kw in ["dikkat", "izlenmeli", "takip", "doz ayarı", "orta risk"]):
+                risk_class = "risk-moderate"
+                risk_label = '<i class="fa-solid fa-circle-exclamation"></i> DİKKAT / İZLENMELİ'
+        else:
+                risk_class = "risk-low"
+                risk_label = '<i class="fa-solid fa-check-circle"></i> GÜVENLİ'
+                
+        def update_stream_ui(cur_summary_list, cur_mech, cur_rec):
+                bullets_html = "".join([f"<li>{item}</li>" for item in cur_summary_list])
+                html = f"""
+                <div class="chat-container" style="margin-bottom: 0;">
+                    <div class="medical-report" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: none; box-shadow: none;">
+                        <div class="medical-report-header">
+                            <span class="medical-report-title"><i class="fa-solid fa-notes-medical"></i> {title}</span>
+                            <span class="risk-badge {risk_class}">{risk_label}</span>
+                        </div>
+                        <div class="report-section">
+                            <div class="report-section-title"><i class="fa-solid fa-clipboard-list"></i> Klinik Bulgular ve Özet</div>
+                            <div class="report-section-content">
+                                <ul>
+                                    {bullets_html}
+                                </ul>
+                            </div>  
+                        </div>
+                        <div class="report-section">
+                            <div class="report-section-title"><i class="fa-solid fa-dna"></i> Etkileşim Mekanizması</div>
+                            <div class="report-section-content">{cur_mech}</div>
+                        </div>
+                        <div class="report-section" style="background-color: #EAEFF5; padding: 1rem; border-radius: 8px; border-left: 5px solid #0056B3; margin-bottom: 0; box-shadow: 0 2px 4px rgba(0, 86, 179, 0.05);">
+                            <div class="report-section-title" style="color: #0056B3; font-size: 0.9rem; margin-bottom: 0.5rem;"><i class="fa-solid fa-user-md" style="font-size: 1.2em; margin-right: 0.2rem;"></i> Hekim Klinik Karar Önerisi</div>
+                            <div class="report-section-content" style="font-weight: 600; color: #1E293B; font-size: 0.95rem;">{cur_rec}</div>
+                        </div>
+                    </div>
+                </div>
+                """
+                stream_placeholder.markdown(html, unsafe_allow_html=True)
+
+        cur_summary = []
+            
+            # 1. Stream Bullets
+        for bullet in summary_list:
+                words = bullet.split(' ')
+                current_bullet_text = ""
+                for i, w in enumerate(words):
+                    current_bullet_text += w + (" " if i < len(words) - 1 else "")
+                    temp_list = cur_summary + [current_bullet_text + "▌"]
+                    update_stream_ui(temp_list, "", "")
+                    time.sleep(0.05)
+                cur_summary.append(bullet)
+                
+            # 2. Stream Mechanism
+        mech_words = mech_full.split(' ')
+        cur_mech = ""
+        for i, w in enumerate(mech_words):
+                if not w: continue
+                cur_mech += w + (" " if i < len(mech_words) - 1 else "")
+                update_stream_ui(cur_summary, cur_mech + "▌", "")
+                time.sleep(0.05)   
+
+            # 3. Stream Recommendation
+        rec_words = rec_full.split(' ')
+        cur_rec = ""
+        for i, w in enumerate(rec_words):
+                if not w: continue
+                cur_rec += w + (" " if i < len(rec_words) - 1 else "")
+                update_stream_ui(cur_summary, mech_full, cur_rec + "▌")
+                time.sleep(0.05)
+                
+            # Akış sonu, son durumu (imleçsiz) ekrana bas
+        update_stream_ui(cur_summary, mech_full, rec_full)
+        time.sleep(0.1)
+
+        # Akış bittikten sonra stream placeholder'ı temizle, böylece asıl UI renderlanabilir
+        stream_placeholder.empty()
+
     except Exception as e:
         loading_placeholder.empty()
         st.error("⚠️ Klinik Analiz Hatası: Sorgulanan ilaçlar veya etkileşimler hakkında sistemde yeterli tıbbi veri bulunamadı veya teknik bir sorun oluştu. Hastanın güvenliği için lütfen girdilerinizi kontrol edip tekrar deneyiniz veya resmi KÜB/KT kılavuzlarına başvurunuz.")
         return
-        
-    loading_placeholder.empty()
         
     end_time = time.time()
     elapsed_time = end_time - start_time
@@ -781,6 +1204,9 @@ def handle_query(query_text):
     # Update current active references on right panel
     st.session_state.current_references = result.get("references", [])
     st.session_state.last_query = query_text
+    
+    # İşlem tamamlandığında sayfayı yenileyerek UI'ın temiz bir şekilde oluşturulmasını sağla
+    st.rerun()
 
 # Custom Streamlit Modal Dialog for PDF Simulator
 @st.dialog("Kılavuz Belgesi Görüntüleyici", width="large")
@@ -789,7 +1215,7 @@ def show_pdf_viewer(doc_name, chapter_page, snippet):
 
     # 1. Öncellikle gelen metindeki &lt;, &gt;, &quot; gibi ifadeleri çözüyoruz
     decoded_snippet = html.unescape(snippet)
-    
+
     # 2. Metnin içine bulaşmış olan her türlü ham <... > HTML etiketini temizliyoruz
     clean_snippet = re.sub(r'<[^>]+>', '', decoded_snippet)
     
@@ -810,8 +1236,8 @@ def show_pdf_viewer(doc_name, chapter_page, snippet):
         <div style="text-align: center; border-bottom: 2px double #E2E8F0; padding-bottom: 1rem; margin-bottom: 1.5rem;">
             <h4 style="color: #004080; margin: 0; font-weight: 700; font-size: 1.1rem; text-transform: uppercase;">T.C. SAĞLIK BAKANLIĞI</h4>
             <small style="color: #64748B; font-weight: 600; font-size: 0.75rem; letter-spacing: 1px;">KLİNİK REHBER & TEDAVİ PROTOKOLLERİ ARŞİVİ</small>
-        </div>
-        
+        </div> 
+
         <p style="font-size: 0.85rem; color: #64748B; margin-bottom: 1.5rem; line-height: 1.4;">
             <b>Belge Sınıfı:</b> Ulusal Klinik Karar Destek Standardı Belgesi<br/>
             <b>Arşiv Kodu:</b> SB-GUIDE-2025-v9.42 &nbsp;|&nbsp; <b>Erişim:</b> Yetkili Sağlık Personeli (Güvenli Bağlantı)
@@ -828,8 +1254,8 @@ def show_pdf_viewer(doc_name, chapter_page, snippet):
         
         <div style="font-size: 0.85rem; color: #334155; line-height: 1.6;">
             <p><b>Klinik Uygulama Notu:</b> Yukarıda alıntılanan kılavuz metni, T.C. Sağlık Bakanlığı TUKMOS (Tıpta Uzmanlık Kurulu Müfredat Oluşturma ve Standart Belirleme Sistemi) komisyonları ve ilgili dernekler tarafından onaylanan en güncel konsensüs kararlarını yansıtmaktadır. Karar aşamasında hastanın bireysel böbrek/karaciğer parametreleri ve komorbidite geçmişi önceliklidir.</p>
-        </div>
-        
+        </div> 
+
         <div style="margin-top: 2rem; border-top: 1px solid #E2E8F0; padding-top: 1rem; display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; color: #94A3B8;">
             <span>Dijital İmzalı Doküman: TUKMOS-SECURE-ID-884A9</span>
             <span>Sayfa Arşivi Resmi Çıktısı</span>
@@ -895,12 +1321,19 @@ def page_giris():
 
 def page_sss():
     st.markdown("<h2 style='color: #004080;'><i class='fa-solid fa-circle-question'></i> Sıkça Sorulan Sorular (SSS)</h2>", unsafe_allow_html=True)
-    with st.expander("RAG Sistemi Nasıl Çalışır?"):
-        st.write("RAG (Retrieval-Augmented Generation), sorduğunuz soruyu önce T.C. Sağlık Bakanlığı'nın güncel ve onaylı klinik rehberlerinde arar. Bulduğu spesifik tıbbi paragrafları referans alarak yapay zeka aracılığıyla size kanıta dayalı, hekim dostu bir özet sunar. Bu sayede halüsinasyon (yanlış bilgi üretimi) riski en aza indirilir.")
+    with st.expander("Sistem Hangi Tıbbi Kaynakları ve Rehberleri Referans Alıyor?"):
+        st.write("Sistem, T.C. Sağlık Bakanlığı Türkiye İlaç ve Tıbbi Cihaz Kurumu (TİTCK) tarafından onaylanmış resmi Kısa Ürün Bilgileri (KÜB) ve Kullanma Talimatları (KT) dökümanlarını, ulusal tedavi kılavuzlarını ve güncel klinik protokolleri referans almaktadır.")
     with st.expander("Sistemde Hangi İlaç ve Rehber Verileri Bulunuyor?"):
         st.write("Şu anki prototip sürümünde özellikle Warfarin, Metformin, Glimepirid, İbuprofen (Artril) ve Kontrast Madde (İyotlu) gibi sık etkileşime giren ilaçların 2025 güncel prospektüs ve klinik rehber verileri indekslenmiştir.")
+    with st.expander("Tıbbi veritabanı ve kılavuzlar ne sıklıkla güncellenir?"):
+        st.write("TİTCK ve ilgili klinik dernekler tarafından yayımlanan güncel KÜB/KT revizyonları periyodik olarak sistemdeki vektör veritabanına yeniden indekslenir, böylece en güncel kılavuz bilgileriyle yanıt üretilmesi sağlanır.")
+    with st.expander("RAG Sistemi Nasıl Çalışır?"):
+        st.write("RAG (Retrieval-Augmented Generation), sorduğunuz soruyu önce T.C. Sağlık Bakanlığı'nın güncel ve onaylı klinik rehberlerinde arar. Bulduğu spesifik tıbbi paragrafları referans alarak yapay zeka aracılığıyla size kanıta dayalı, hekim dostu bir özet sunar. Bu sayede halüsinasyon (yanlış bilgi üretimi) riski en aza indirilir.")
+    with st.expander("Çoklu ilaç etkileşim sorgulaması nasıl yapılıyor?"):
+        st.write("Sorgu kutusuna birden fazla ilaç veya etken madde adı girdiğinizde (örn. 'Parasetamol ve İbuprofen'), gelişmiş yönlendirici (router) mekanizması her iki ilacın KÜB dökümanlarını eş zamanlı tarar. Sistem, ilaç etkileşimi, kontrendikasyon ve dozaj çakışmalarını ayrı kartlar halinde gruplayarak sunar.")
     with st.expander("Sistem İnternet Bağlantısı Gerektirir mi?"):
         st.write("Evet, dil modeline erişim ve güncel veri tabanı sorguları için internet bağlantısı gerekmektedir. Ancak kurum içi sunucularda tamamen yerel (on-premise) çalışacak kapalı devre versiyonu da mevcuttur.")
+    
 
 def page_yardim():
     st.markdown("<h2 style='color: #004080;'><i class='fa-solid fa-headset'></i> Yardım ve İletişim</h2>", unsafe_allow_html=True)
@@ -933,7 +1366,7 @@ def page_sorgulama():
             </div>
         </div>
         """
-    else:
+    else: 
         header_html = """
         <div class="header-container">
             <span class="logo-fallback"><i class="fa-solid fa-stethoscope"></i></span>
@@ -962,8 +1395,8 @@ def page_sorgulama():
                 """, unsafe_allow_html=True)
             
                 st.markdown('<div class="quick-queries-title"><i class="fa-solid fa-circle-info"></i> Hızlı Örnek Sorgular (Prototip Deneyin)</div>', unsafe_allow_html=True)
-            
-                # Grid layout for quick query cards
+
+              # Grid layout for quick query cards
                 q_cols = st.columns(3)
                 quick_queries = [
             "Warfarin kullanan bir hastaya ibuprofen verilirse ne olur?",
@@ -979,17 +1412,47 @@ def page_sorgulama():
                             use_container_width=True, 
                             type="secondary"
                         ):
-                            handle_query(q_text)
+                            st.session_state.pending_quick_query = q_text
                             st.rerun()
 
         # Chat / Query History Container
         if len(st.session_state.chat_history) > 0:
-            with st.container(border=True):
-                st.markdown('<div class="section-title"><i class="fa-solid fa-magnifying-glass"></i> Klinik Sorgu Geçmişi ve Sonuçlar</div>', unsafe_allow_html=True)
-            
-                # Render messages in historical order
+            with st.container(border=True): 
+                # Toplam tur sayısını hesapla (her user mesajı = 1 tur)
+                total_turns = sum(1 for m in st.session_state.chat_history if m["role"] == "user")
+                
+                header_suffix = f"{total_turns} Sorgu Turu" if total_turns > 1 else "1 Sorgu Turu"
+                st.markdown(f'<div class="section-title"><i class="fa-solid fa-comments-medical"></i> Klinik Sorgu Geçmişi — <span style="font-size:0.8rem; color:#64748B; font-weight:500;">{header_suffix}</span></div>', unsafe_allow_html=True) 
+
+                # Mesajları turlar halinde gruplandır
+                turn_number = 0
                 for idx, msg in enumerate(st.session_state.chat_history):
                     if msg["role"] == "user":
+                        turn_number += 1
+                        is_followup = turn_number > 1
+                        
+                        # Tur ayırıcısı (2. tur ve sonrası)
+                        if is_followup:
+                            st.markdown(f"""
+                            <div class="turn-separator">
+                                <div class="turn-separator-line"></div>
+                                <span class="turn-badge"><i class="fa-solid fa-arrow-turn-down"></i> Tur {turn_number}</span>
+                                <div class="turn-separator-line"></div>
+                            </div>
+                            """, unsafe_allow_html=True)
+                        else:
+                            st.markdown(f"""
+                            <div class="turn-separator" style="margin-top:0;">
+                                <div class="turn-separator-line"></div>
+                                <span class="turn-badge"><i class="fa-solid fa-circle-play"></i> Tur 1 — İlk Sorgu</span>
+                                <div class="turn-separator-line"></div>
+                            </div>
+                            """, unsafe_allow_html=True)
+                        
+                        # Takip sorgusu bağlam rozeti
+                        if is_followup:
+                            st.markdown('<div class="context-badge"><i class="fa-solid fa-link"></i> ÖNCEKİ BAĞLAMA DAYALI TAKİP SORGUSU</div>', unsafe_allow_html=True)
+                        
                         st.markdown(f"""
                         <div class="chat-container">
                             <div class="message-user">
@@ -998,7 +1461,7 @@ def page_sorgulama():
                             </div>
                         </div>
                         """, unsafe_allow_html=True)
-                    else:
+                    else:  
                         # Assistant Medical Report response
                         rep = msg["content"]
                         unique_report_id = f"print_report_id_{idx}_{int(time.time() * 1000)}"
@@ -1014,7 +1477,7 @@ def page_sorgulama():
                             plain_risk_label = "VERİ YETERSİZ / BELİRSİZ"
                             
                             # Hekim önerisini kuru bir metin yerine daha detaylı ve uyarıcı bir dille eziyoruz
-                            rep['recommendation'] = "Sistem veritabanında bu ilaç kombinasyonuna dair yeterli tıbbi kanıt rehberi bulunamamıştır. Hastanın güvenliği adına güncel ulusal KÜB/KT kılavuzlarının manuel olarak incelenmesi, hastanın böbrek/karaciğer fonksiyonlarının kontrol edilmesi ve klinik kararın hekim inisiyatifinde verilmesi önerilir."
+                            rep['recommendation'] = "Sistem veritabanında bu ilaç kombinasyonuna dair yeterli tıbbi kanıt rehberi bulunamamıştır. Hastanın güvenliği adına güncel ulusal KÜB/KT kılavuzlarının manuel olarak incelenmesi, hastanın böbrek/karaciğer fonksiyonlarının kontrol edilmesi ve klinik kararın hekim inisiyatifinde verilmesi önerilir." 
                         elif any(kw in rep_str for kw in ["kontrendike", "kontrendikasyon", "ölüm", "yüksek risk", "tehlikeli"]):
                             risk_class = "risk-high"
                             risk_label = '<i class="fa-solid fa-triangle-exclamation"></i> YÜKSEK RİSK / KONTRENDİKASYON'
@@ -1037,7 +1500,7 @@ def page_sorgulama():
                             <div id="{unique_report_id}" class="medical-report" style="border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: none; box-shadow: none;">
                                 <div class="medical-report-header">
                                     <span class="medical-report-title"><i class="fa-solid fa-notes-medical"></i> {rep['title']}</span>
-                                    <span class="risk-badge {risk_class}">{risk_label}</span>
+                                    <span class="risk-badge {risk_class}">{risk_label}</span> 
                                 </div>
                                 <div class="report-section">
                                     <div class="report-section-title"><i class="fa-solid fa-clipboard-list"></i> Klinik Bulgular ve Özet</div>
@@ -1059,7 +1522,7 @@ def page_sorgulama():
                         </div>
                         """, unsafe_allow_html=True)
                     
-                        # Prepare plain text for clipboard (HATA 1 ÇÖZÜMÜ: Çift ters çizgi yerine tek kaçış dizini eklendi)
+                        # Prepare plain text for clipboard (HATA 1 ÇÖZÜMÜ: Çift ters çizgi yerine tek kaçış dizini eklendi) 
                         copy_text = "KLİNİK ANALİZ RAPORU\n"
                         copy_text += "──────────────────────────────\n"
                         copy_text += f"Durum: {plain_risk_label}\n\n"
@@ -1094,7 +1557,7 @@ def page_sorgulama():
                                     border-bottom-left-radius: 12px;
                                     border-bottom-right-radius: 12px;
                                     box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);
-                                }}
+                                }} 
                                 .btn-group {{
                                     display: flex;
                                     gap: 0.75rem;
@@ -1128,7 +1591,7 @@ def page_sorgulama():
                                 }}
                             </style>
                         </head>
-                        <body>
+                        <body>  
                             <div class="btn-group">
                                 <button id="copyBtn" onclick="copyToClipboard()">
                                     <i class="fa-regular fa-copy"></i> Panoya Kopyala
@@ -1157,7 +1620,7 @@ def page_sorgulama():
                                     }}).catch(function(err) {{
                                         console.error('Kopyalama hatası: ', err);
                                     }});
-                                }}
+                                }} 
                                 function printReport() {{
                                     try {{
                                         const parentDoc = window.parent.document;
@@ -1184,7 +1647,7 @@ def page_sorgulama():
                                                 const existingClone = parentDoc.getElementById('print-clone-element');
                                                 if(existingClone) existingClone.remove();
                                             }}, 1000);
-                                        }} else {{
+                                        }} else {{  
                                             // Fallback
                                             window.parent.print();
                                         }}
@@ -1211,9 +1674,9 @@ def page_sorgulama():
                         placeholder="İlaç adları, etkileşimler veya klinik durum sorgulayın (örn: Metformin ve Kontrast Madde)...",
                         label_visibility="collapsed",
                         key="query_input"
-                    )
-                with input_cols[1]:
-                    submit_button = st.form_submit_button(
+                    )  
+                    with input_cols[1]:
+                        submit_button = st.form_submit_button(
                         label="Sorgula", 
                         use_container_width=True,
                         type="primary"
@@ -1232,6 +1695,11 @@ def page_sorgulama():
                 st.session_state.last_query = ""
                 st.rerun()
 
+        if st.session_state.get("pending_quick_query"):
+            query = st.session_state.pending_quick_query
+            st.session_state.pending_quick_query = None
+            handle_query(query)
+            st.rerun() 
 
     # RIGHT 1/3: SOURCES & REFERENCES PANEL
     with col2:
@@ -1245,36 +1713,47 @@ def page_sorgulama():
                 </div>
                 """, unsafe_allow_html=True)
             
-                # Render each source card
-                for idx, src in enumerate(st.session_state.current_references):
-                    st.markdown(f"""
-                    <div class="source-card">
-                        <div class="source-meta">
-                            <span>DOKÜMAN ID: {src['doc_id']}</span>
-                            <span>{src['chapter_page']}</span>
-                        </div>
-                        <div class="source-title-text">
-                            <i class="fa-solid fa-file-invoice"></i> {src['doc_name']}
-                        </div>
-                        <div class="source-snippet">
-                            "{src['snippet']}"
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
+                import collections
                 
-                    # Use Streamlit dialog/modal simulation for "Dökümanı Aç"
-                    # Note: We must place the button within the streamlit flow for interaction
-                    # To lay it out neatly, we put it directly after each markdown block using st.button
-                    if st.button(
-                        f"Dökümanı Aç ({src['doc_id']})", 
-                        key=f"open_doc_{idx}", 
-                        use_container_width=True
-                    ):
-                        show_pdf_viewer(
-                            doc_name=src['doc_name'], 
-                            chapter_page=src['chapter_page'], 
-                            snippet=src['snippet']
-                        )
+                # Kaynakları doc_name'e göre grupla
+                grouped_refs = collections.defaultdict(list)
+                for src in st.session_state.current_references:
+                    grouped_refs[src['doc_name']].append(src)
+                
+                # Tek bir döküman grubu varsa açık başlasın, çokluysa kapalı başlasın
+                is_single_group = len(grouped_refs) == 1
+                
+                for doc_name, refs in grouped_refs.items():
+                    expander_title = f" {doc_name} ({len(refs)} Referans)"
+                    with st.expander(expander_title, expanded=is_single_group):
+                        for idx, src in enumerate(refs):
+                            st.markdown(f"""
+                            <div class="source-card">
+                                <div class="source-meta">
+                                    <span>DOKÜMAN ID: {src['doc_id']}</span>
+                                    <span>{src['chapter_page']}</span>
+                                </div>
+                                <div class="source-title-text">
+                                    <i class="fa-solid fa-file-invoice"></i> {src['doc_name']} 
+                                </div>
+                                <div class="source-snippet">
+                                    "{src['snippet']}"
+                                </div>
+                            </div>
+                            """, unsafe_allow_html=True)
+                        
+                            # Buton key çakışmasını önlemek için güvenli bir isim ve index oluşturuyoruz
+                            safe_doc_name = "".join([c if c.isalnum() else "_" for c in doc_name])
+                            if st.button(
+                                f"Dökümanı Aç ({src['doc_id']})", 
+                                key=f"open_doc_{safe_doc_name}_{idx}", 
+                                use_container_width=True
+                            ):
+                                show_pdf_viewer(
+                                    doc_name=src['doc_name'], 
+                                    chapter_page=src['chapter_page'], 
+                                    snippet=src['snippet']
+                                )
             else:
                 # Empty state
                 st.markdown("""
