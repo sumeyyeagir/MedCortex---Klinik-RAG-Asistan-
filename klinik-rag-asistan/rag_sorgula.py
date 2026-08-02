@@ -385,6 +385,30 @@ diger alanlarda "Yeterli klinik veri bulunamadi" ifadesini kullan.
     rapor["references"] = referanslar
 
     _cachee_yaz(soru, rapor)
+
+    try:
+        log_klasoru = os.path.join(_BU_DOSYANIN_KLASORU, "logs")
+        os.makedirs(log_klasoru, exist_ok=True)
+        log_dosyasi = os.path.join(log_klasoru, "sorgu_log.csv")
+        yeni_dosya = not os.path.exists(log_dosyasi)
+        with open(log_dosyasi, "a", encoding="utf-8") as f:
+            if yeni_dosya:
+                f.write("tarih,soru,risk,kaynak_sayisi\n")
+            f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")},"{soru}",{rapor.get("risk","unknown")},{len(referanslar)}\n')
+    except Exception:
+        pass
+
+
+
+
+
+
+
+
+
+
+
+
     return rapor
 
 
