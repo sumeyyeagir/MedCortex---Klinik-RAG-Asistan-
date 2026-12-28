@@ -1,18 +1,3 @@
-Takım İsmi
-
-Takım-105
-
-Ürün İle İlgili Bilgiler
-
-Takım Elemanları
-
-
-Zeynep Nida Demir: Scrum Master / Developer
-Rumeysa Akkora: Product Owner / Developer
-Sümeyye Ağır: Developer (Prompt & Test)
-Sefa Bulut: Developer (Backend)
-
-
 Ürün İsmi
 
 --Klinik Rehber & İlaç Etkileşim Güvenliği RAG Asistanı--
